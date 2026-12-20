@@ -1,0 +1,96 @@
+name: Build WextronBot APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      # Ekstrak ZIP mentah yang diupload ke repo, lalu cari folder proyek (yang berisi settings.gradle)
+      - name: Ekstrak ZIP dan cari folder proyek
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP_FILE="$(find . -maxdepth 3 -type f -iname '*.zip' -not -path './.git/*' -not -path './_extracted/*' -print -quit)"
+
+          rm -rf _extracted
+          mkdir -p _extracted
+
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Mengekstrak: $ZIP_FILE"
+            # exit code 1 pada unzip hanya peringatan (mis. path ala Windows), bukan error fatal
+            unzip -q -o "$ZIP_FILE" -d _extracted || [ $? -eq 1 ]
+            SEARCH_DIR="_extracted"
+          else
+            echo "Tidak ada file ZIP, memakai isi repo langsung."
+            SEARCH_DIR="."
+          fi
+
+          SETTINGS="$(find "$SEARCH_DIR" -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -not -path '*/.git/*' -not -path '*/__MACOSX/*' -print -quit)"
+
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::settings.gradle tidak ditemukan. Pastikan ZIP berisi proyek Android yang benar."
+            find . -maxdepth 3 -not -path './.git/*' | head -n 60
+            exit 1
+          fi
+
+          PROJECT_DIR="$(cd "$(dirname "$SETTINGS")" && pwd)"
+          echo "Folder proyek: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # Runner Ubuntu sudah membawa Android SDK. Langkah ini hanya memastikan lisensi + platform 34.
+      - name: Siapkan Android SDK
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Android SDK: $SDK_ROOT"
+          echo "sdk.dir=$SDK_ROOT" > "$PROJECT_DIR/local.properties"
+
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0" \
+              || echo "::warning::sdkmanager gagal, lanjut memakai SDK bawaan runner"
+          else
+            echo "::warning::sdkmanager tidak ditemukan, lanjut memakai SDK bawaan runner"
+          fi
+
+      - name: Build APK debug
+        shell: bash
+        env:
+          # Opsional: buat Secret GROQ_API_KEY agar key tertanam di APK. Boleh kosong.
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          cd "$PROJECT_DIR"
+          gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: WextronBot-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          
